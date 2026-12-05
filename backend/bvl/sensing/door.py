@@ -114,7 +114,9 @@ class DoorStateMachine:
                                + 0.3 * (1.0 - p["gap"] / self.outside_to_inside_s))
                 out.append(DoorCross("in", conf, long_crossing, now))
                 in_emitted = True
-                self._after_in(now)
+                # The tailgate window runs from the moment the person crossed
+                # (pending start), not from the deliberately late confirmation.
+                self._after_in(p["t"])
 
         # 6. tailgate: door quiet, then active again within the window
         if self._tail_until is not None:
@@ -154,8 +156,8 @@ class DoorStateMachine:
         self._prev_others = others
         return out
 
-    def _after_in(self, now: float) -> None:
+    def _after_in(self, crossed_at: float) -> None:
         self._pending_in = None
         self._out_candidate = None
-        self._tail_until = now + self.tailgate_window_s
+        self._tail_until = crossed_at + self.tailgate_window_s
         self._tail_quiet = False

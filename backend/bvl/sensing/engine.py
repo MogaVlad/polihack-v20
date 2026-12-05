@@ -2,8 +2,11 @@
 
 Core (A3.6a): ingests CSI/HB/MMW records, computes per-link scores,
 z-scores and active flags, runs the empty-room calibration, tracks nodes and
-returns the sensing part of the room state (contract §14). Zones, door and
-occupancy are placeholders until A3.6b.
+returns the sensing part of the room state (contract §14).
+
+Full (A3.6b): every tick also runs the zone classifier, the door state
+machine and the occupancy tracker, and emits ``zone.enter``, ``zone.exit``
+and ``door.cross`` events (contract §11.2).
 
 Time comes only from ``recv_ts`` (records) and ``now`` (ticks); this class
 never reads the wall clock, so it is replayable and testable.
@@ -27,6 +30,8 @@ from bvl.sensing.calibration import (
     HysteresisBank,
 )
 from bvl.sensing.csi import CsiLinkTracker
+from bvl.sensing.door import DoorStateMachine
+from bvl.sensing.occupancy import OccupancyTracker, ZoneEvent
 from bvl.sensing.zones import ZONES, ZoneCalibrator, ZoneClassifier, features
 
 log = logging.getLogger("bvl.sensing")
@@ -58,6 +63,22 @@ class SensingEngine:
         self.classifier = ZoneClassifier(self.links, gate_sum=float(self.cfg["zone_gate_sum"]),
                                          min_similarity=float(self.cfg["zone_min_similarity"]),
                                          hold_s=float(self.cfg["zone_hold_s"]))
+        door_cfg = room_cfg.get("door") or {}
+        self.door = DoorStateMachine(
+            self.links, door_link=str(door_cfg.get("link", "0-3")),
+            outside_to_inside_s=float(door_cfg.get("outside_to_inside_s", 3.0)),
+            inside_to_quiet_s=float(door_cfg.get("inside_to_quiet_s", 4.0)),
+            inside_memory_s=float(door_cfg.get("inside_memory_s", 4.0)),
+            refractory_s=float(door_cfg.get("refractory_s", 2.0)),
+            tailgate_window_s=float(door_cfg.get("tailgate_window_s", 8.0)),
+            long_crossing_s=float(door_cfg.get("long_crossing_s", 2.5)),
+            off_s=float(self.cfg["z_off_s"]),
+        )
+        self.occupancy = OccupancyTracker(self.zone_ids, presume_hold_s=float(self.cfg.get("presume_hold_s", 120.0)))
+        zones_cfg = room_cfg.get("zones") or {}
+        self.zone_labels: dict[str, str] = {
+            z: str((zones_cfg.get(z) or {}).get("label", z)) for z in self.zone_ids
+        }
 
         self._nodes: dict[int, dict] = {
             n: {"last_seen": None, "chip": None, "fw": None, "port": None, "channel": None}
@@ -70,7 +91,6 @@ class SensingEngine:
         self._scores: dict[str, float | None] = {link: None for link in self.links}
         self._rx_rate: dict[int, float] = {n: 0.0 for n in self.node_ids}
         self._replay = False
-        self._occupancy = 0
 
         self._calibrator: EmptyCalibrator | None = None
         self._zone_cal: ZoneCalibrator | None = None
@@ -130,7 +150,32 @@ class SensingEngine:
         self._after_tick(now)
 
     def _after_tick(self, now: float) -> None:
-        """Hook for A3.6b (zones, door, occupancy)."""
+        """Zones, door and occupancy (A3.6b). Silent while calibrating or uncalibrated.
+
+        Replay mode still runs (the replay must go through the same pipeline).
+        """
+        if self._calibration_running() or not self.store.is_calibrated():
+            return
+        z_by_link = {link: (z if z is not None else 0.0) for link, z in self._z.items()}
+        res = self.classifier.update(z_by_link, now)
+        for cross in self.door.update(self._active, now):
+            zone_events = self.occupancy.on_cross(cross.direction, now)
+            self.emit({
+                "type": "door.cross", "layer": "physical", "severity": "info", "source": "sensing",
+                "title": "Door: person entered" if cross.direction == "in" else "Door: person left",
+                "zone": "door",
+                "data": {"direction": cross.direction, "confidence": round(float(cross.confidence), 2),
+                         "occupancy_after": int(self.occupancy.count), "long_crossing": bool(cross.long_crossing)},
+            })
+            self._emit_zone_events(zone_events)
+        self._emit_zone_events(self.occupancy.update(res.confirmed, res.scores, now))
+
+    def _emit_zone_events(self, events: list[ZoneEvent]) -> None:
+        for ev in events:
+            label = self.zone_labels.get(ev.zone, ev.zone)
+            title = f"Movement in {label} zone" if ev.type == "zone.enter" else f"{label} zone empty"
+            self.emit({"type": ev.type, "layer": "physical", "severity": "info", "source": "sensing",
+                       "title": title, "zone": ev.zone, "data": dict(ev.data)})
 
     # ------------------------------------------------------------------ calibration
     def _run_calibration(self, now: float, scores, stats) -> None:
@@ -234,7 +279,8 @@ class SensingEngine:
         return ok
 
     def reset_count(self) -> None:
-        self._occupancy = 0
+        now = self._now if self._now is not None else 0.0
+        self._emit_zone_events(self.occupancy.reset(now))
 
     # ------------------------------------------------------------------ output
     def _sensing_state(self) -> str:
@@ -247,7 +293,7 @@ class SensingEngine:
         return "ok"
 
     def _zones_fragment(self) -> dict:
-        return {z: {"occupied": False, "presumed": False, "last_motion": None, "score": 0.0} for z in self.zone_ids}
+        return self.occupancy.zone_states(self._now if self._now is not None else 0.0)
 
     def state_fragment(self) -> dict:
         online_s = float(self.cfg["node_online_s"])
@@ -278,7 +324,7 @@ class SensingEngine:
         }
         return {
             "sensing": self._sensing_state(),
-            "occupancy": self._occupancy,
+            "occupancy": int(self.occupancy.count),
             "zones": self._zones_fragment(),
             "links": links,
             "nodes": nodes,
