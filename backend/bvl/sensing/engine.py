@@ -91,6 +91,7 @@ class SensingEngine:
         self._scores: dict[str, float | None] = {link: None for link in self.links}
         self._rx_rate: dict[int, float] = {n: 0.0 for n in self.node_ids}
         self._replay = False
+        self._confirmed_zone: str | None = None
 
         self._calibrator: EmptyCalibrator | None = None
         self._zone_cal: ZoneCalibrator | None = None
@@ -155,9 +156,11 @@ class SensingEngine:
         Replay mode still runs (the replay must go through the same pipeline).
         """
         if self._calibration_running() or not self.store.is_calibrated():
+            self._confirmed_zone = None
             return
         z_by_link = {link: (z if z is not None else 0.0) for link, z in self._z.items()}
         res = self.classifier.update(z_by_link, now)
+        self._confirmed_zone = res.confirmed
         for cross in self.door.update(self._active, now):
             zone_events = self.occupancy.on_cross(cross.direction, now)
             self.emit({
@@ -330,6 +333,11 @@ class SensingEngine:
             "nodes": nodes,
             "calibration": calibration,
         }
+
+    @property
+    def confirmed_zone(self) -> str | None:
+        """Zone the classifier confirmed at the last tick (None when none / uncalibrated); read-only (A7.2)."""
+        return self._confirmed_zone
 
     def debug_amplitudes(self, link: str) -> list[float] | None:
         amps = self.tracker.last_amps(link)
