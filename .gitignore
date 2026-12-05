@@ -1,0 +1,3 @@
+# Raw recordings are shared via the team drive, never committed (contract §7).
+# Exception: the CI replay fixture lives outside this folder, in backend/tests/fixtures/replay/ (MACs hashed).
+recordings/
