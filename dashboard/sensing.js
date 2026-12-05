@@ -1,4 +1,4 @@
-// Sensing debug page (card A5.1): live per-link z charts, rate, RSSI and node status.
+// Sensing debug page (cards A5.1, A5.2): live per-link z charts, rate, RSSI, node status, calibration wizard.
 // Data: /ws/ui {"kind":"state"} messages at 5 Hz, or a local generator with ?mock=1.
 "use strict";
 
@@ -108,6 +108,7 @@ function onState(state) {
   renderNodes(lastState.nodes);
   setBanner(lastState.sensing);
   renderStatus();
+  renderWizard(lastState);
   if (typeof window.onSensingState === "function") window.onSensingState(lastState);
 }
 
@@ -146,6 +147,136 @@ function startMock() {
   setInterval(() => onState(mockState()), 200);
 }
 
+// ---------------------------------------------------------------- calibration wizard (A5.2)
+const ZONES = ["door", "desk", "workbench", "rack"];
+const zoneLabels = { door: "Entrance", desk: "Desk", workbench: "Workbench", rack: "Rack" };
+let wizardBusy = false;
+
+function wizardButtons() {
+  return [el("btn-empty")].concat(ZONES.map((z) => el("btn-zone-" + z))).filter(Boolean);
+}
+
+function setWizardMsg(text, isError) {
+  const m = el("wizard-msg");
+  m.textContent = text;
+  m.className = isError ? "error" : "";
+}
+
+function renderTemplate(zone, vec) {
+  const svg = el("tpl-" + zone);
+  if (!svg) return;
+  svg.textContent = "";
+  if (!Array.isArray(vec) || vec.length !== LINKS.length) {
+    const t = svgEl("text", { x: 60, y: 28, "text-anchor": "middle" });
+    t.textContent = "not calibrated";
+    svg.appendChild(t);
+    return;
+  }
+  const bw = 120 / LINKS.length;
+  vec.forEach((v, i) => {
+    const h = Math.max(0, Math.min(1, Number(v) || 0)) * 38;
+    svg.appendChild(svgEl("rect", { x: i * bw + 2, y: 40 - h, width: bw - 4, height: h }));
+    const t = svgEl("text", { x: i * bw + bw / 2, y: 47, "text-anchor": "middle" });
+    t.textContent = LINKS[i];
+    svg.appendChild(t);
+  });
+}
+
+function pad2(n) { return String(n).padStart(2, "0"); }
+
+function renderWizard(state) {
+  const cal = (state && state.calibration) || {};
+  const done = cal.zones || [];
+  const templates = cal.templates || {};
+  ZONES.forEach((z) => {
+    renderTemplate(z, templates[z]);
+    const tick = el("tick-" + z);
+    if (tick) tick.textContent = done.indexOf(z) >= 0 ? "✓" : "";
+  });
+  const at = el("empty-at");
+  if (at) {
+    if (typeof cal.empty_at === "number") {
+      const d = new Date(cal.empty_at * 1000);
+      at.textContent = "Empty calibration: " + pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+    } else {
+      at.textContent = "Empty calibration: none";
+    }
+  }
+  const btn = el("btn-empty");
+  if (btn) btn.style.display = state && state.sensing === "replay" ? "none" : "";
+}
+
+function startCountdown(seconds) {
+  const prog = el("wizard-progress");
+  const end = Date.now() + seconds * 1000;
+  const tick = () => {
+    const left = Math.max(0, Math.ceil((end - Date.now()) / 1000));
+    prog.textContent = left + " s";
+    return left;
+  };
+  tick();
+  const timer = setInterval(() => { if (tick() <= 0) clearInterval(timer); }, 250);
+  return { stop: () => clearInterval(timer), end };
+}
+
+function fakeTemplate(zone) {
+  const base = { door: [0.2, 0.1, 0.1, 0.9, 0.3, 0.3], desk: [0.9, 0.1, 0.1, 0.2, 0.3, 0.3],
+                 workbench: [0.1, 0.9, 0.1, 0.1, 0.3, 0.3], rack: [0.1, 0.1, 0.9, 0.2, 0.3, 0.3] }[zone];
+  const n = Math.sqrt(base.reduce((a, v) => a + v * v, 0));
+  return base.map((v) => v / n);
+}
+
+function startWizardStep(kind, zone, seconds) {
+  if (wizardBusy) return;
+  wizardBusy = true;
+  wizardButtons().forEach((b) => { b.disabled = true; });
+  setWizardMsg(kind === "empty" ? "Stay OUTSIDE the square and keep still"
+    : "Walk around inside the " + (zoneLabels[zone] || zone) + " zone", false);
+  const countdown = startCountdown(seconds);
+  const finish = (ok, text) => {
+    countdown.stop();
+    el("wizard-progress").textContent = "";
+    setWizardMsg(text, !ok);
+    wizardBusy = false;
+    wizardButtons().forEach((b) => { b.disabled = false; });
+  };
+
+  if (MOCK) {
+    setTimeout(() => {
+      if (kind === "empty") {
+        mock.calibration.empty_at = Date.now() / 1000;
+      } else {
+        mock.calibration.templates[zone] = fakeTemplate(zone);
+        if (mock.calibration.zones.indexOf(zone) < 0) mock.calibration.zones.push(zone);
+      }
+      finish(true, "Done");
+    }, seconds * 1000);
+    return;
+  }
+
+  const url = kind === "empty" ? "/api/control/calibrate_empty" : "/api/control/calibrate_zone";
+  const body = kind === "empty" ? { seconds } : { zone, seconds };
+  // No fetch timeout: the server may answer only when the calibration is over.
+  fetch(url, {
+    method: "POST",
+    headers: { "Authorization": "Bearer " + TOKEN, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }).then((r) => r.text().then((text) => {
+    if (r.ok) finish(true, "Done");
+    else finish(false, "Error " + r.status + ": " + text);
+  })).catch((err) => finish(false, "Error: " + err));
+}
+
+function initWizard() {
+  const btn = el("btn-empty");
+  if (btn) btn.addEventListener("click", () => startWizardStep("empty", null, 30));
+  ZONES.forEach((z) => {
+    const b = el("btn-zone-" + z);
+    if (b) b.addEventListener("click", () => startWizardStep("zone", z, 20));
+  });
+  renderWizard(null);
+}
+
 // ---------------------------------------------------------------- config
 function loadConfig() {
   if (location.protocol === "file:") return Promise.resolve();
@@ -153,11 +284,15 @@ function loadConfig() {
     const s = cfg && cfg.sensing;
     if (s && typeof s.z_on === "number") zOn = s.z_on;
     if (s && typeof s.z_off === "number") zOff = s.z_off;
+    const zones = (cfg && cfg.zones) || {};
+    ZONES.forEach((z) => { if (zones[z] && zones[z].label) zoneLabels[z] = zones[z].label; });
+    ZONES.forEach((z) => { const b = el("btn-zone-" + z); if (b) b.textContent = "Walk in " + zoneLabels[z] + " (20 s)"; });
   }).catch(() => {});
 }
 
 function init() {
   LINKS.forEach(buildChart);
+  initWizard();
   renderNodes({});
   renderStatus();
   loadConfig().then(() => {
