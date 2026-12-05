@@ -21,6 +21,7 @@ import collections
 import importlib
 import logging
 import time
+from pathlib import Path
 from typing import Callable
 
 from bvl.ingest.parser import (
@@ -75,7 +76,35 @@ class IngestPipeline:
         self.counts: dict[str, int] = {k: 0 for k in _COUNT_KEYS}
         self.port_nodes: dict[str, int] = {}
         self.recent_logs: collections.deque = collections.deque(maxlen=200)
-        self.recorder: object | None = None      # set by A6.1
+        self.recorder: object | None = None      # RawRecorder while recording (A6.1)
+        self.recordings_dir: str | Path = "recordings"
+        self.calibration_path: str | Path = "data/calibration.json"
+
+    # ------------------------------------------------------------------ recording (A6.1)
+    def record(self, action: str, scenario: str | None = None) -> str | None:
+        """Backend ``POST /api/control/record``: start/stop raw recording.
+
+        ``start`` returns the new file path (``ValueError`` for a bad scenario
+        name); ``stop`` returns the path that was recorded, or ``None`` if
+        nothing was recording.
+        """
+        if action == "start":
+            from bvl.ingest.recorder import RawRecorder   # local import keeps pipeline light
+
+            if self.recorder is not None:
+                self.recorder.stop()
+            rec = RawRecorder(self.recordings_dir, calibration_path=self.calibration_path)
+            path = rec.start(scenario or "")
+            self.recorder = rec
+            return str(path)
+        if action == "stop":
+            rec, self.recorder = self.recorder, None
+            if rec is None:
+                return None
+            rec.stop()
+            path = getattr(rec, "path", None)
+            return str(path) if path is not None else None
+        raise ValueError(f"unknown record action {action!r}")
 
     # ------------------------------------------------------------------ hooks
     def _hook(self, kind: str):
@@ -105,7 +134,7 @@ class IngestPipeline:
             self.counts["ignored"] += 1
             return None
 
-        if self.recorder is not None:
+        if self.recorder is not None and origin == "live":      # replayed lines are not re-recorded
             try:
                 self.recorder.write(recv_ts, port, line)
             except Exception:   # noqa: BLE001 - recording must never stop ingest
