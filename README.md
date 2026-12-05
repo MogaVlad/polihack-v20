@@ -6,4 +6,4 @@ Repository for PoliHack v20 [Cybersecurity] - KaliMera.
 - [@Cosma06](https://github.com/Cosma06)
 - [@mnaomii](https://github.com/mnaomii)
 - [@MatenciucSebastian](https://github.com/MatenciucSebastian)
-- [@MogaVlad](https://github.com/MogaVlad)
+- Teamleader: [@MogaVlad](https://github.com/MogaVlad)
