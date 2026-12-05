@@ -1,6 +1,5 @@
 # polihack-v20
 
-Repository for PoliHack v20 [Cybersecurity] - KaliMera.
 
 ## Team
 - Injineru de Sistem : [@Cosma06](https://github.com/Cosma06)
