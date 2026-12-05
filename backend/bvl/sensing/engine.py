@@ -27,6 +27,7 @@ from bvl.sensing.calibration import (
     HysteresisBank,
 )
 from bvl.sensing.csi import CsiLinkTracker
+from bvl.sensing.zones import ZONES, ZoneCalibrator, ZoneClassifier, features
 
 log = logging.getLogger("bvl.sensing")
 
@@ -35,6 +36,7 @@ DEFAULT_ZONES = ["door", "desk", "workbench", "rack"]
 SENSING_DEFAULTS = {
     "window_s": 1.0, "z_on": 5.0, "z_off": 3.0, "z_on_s": 0.3, "z_off_s": 1.5,
     "eps": 0.001, "hampel": False, "node_online_s": 2.0,
+    "zone_gate_sum": 8.0, "zone_min_similarity": 0.7, "zone_hold_s": 0.5,
 }
 TICKS_PER_S = 10.0          # B calls tick() every 100 ms
 
@@ -53,6 +55,9 @@ class SensingEngine:
                                       hampel=bool(self.cfg["hampel"]))
         self.hyst = HysteresisBank(self.links, **self.cfg)
         self.store = CalibrationStore(calibration_path, links=self.links)
+        self.classifier = ZoneClassifier(self.links, gate_sum=float(self.cfg["zone_gate_sum"]),
+                                         min_similarity=float(self.cfg["zone_min_similarity"]),
+                                         hold_s=float(self.cfg["zone_hold_s"]))
 
         self._nodes: dict[int, dict] = {
             n: {"last_seen": None, "chip": None, "fw": None, "port": None, "channel": None}
@@ -68,6 +73,7 @@ class SensingEngine:
         self._occupancy = 0
 
         self._calibrator: EmptyCalibrator | None = None
+        self._zone_cal: ZoneCalibrator | None = None
         self._cal_future: asyncio.Future | None = None
 
         self.load_calibration()
@@ -117,6 +123,8 @@ class SensingEngine:
         else:
             eps = float(self.cfg["eps"])
             zs = {link: self.store.z(link, scores.get(link), eps) for link in self.links}
+            if self._zone_cal is not None:
+                self._run_zone_calibration(now, zs)
         self._z = zs
         self._active = self.hyst.update(zs, now)
         self._after_tick(now)
@@ -153,8 +161,41 @@ class SensingEngine:
         if fut is not None and not fut.done():
             fut.set_result(result)
 
+    def _run_zone_calibration(self, now: float, zs: dict[str, float | None]) -> None:
+        cal = self._zone_cal
+        if cal.started_at is None:
+            cal.start(now)
+        cal.add(now, features(zs, self.links))
+        if not cal.is_done(now):
+            return
+        fut, self._cal_future = self._cal_future, None
+        self._zone_cal = None
+        zone = cal.zone
+        seconds = int(cal.seconds) if float(cal.seconds).is_integer() else cal.seconds
+        try:
+            vec = cal.finish()
+        except CalibrationError as exc:
+            log.warning("zone calibration for %s failed: %s", zone, exc)
+            if fut is not None and not fut.done():
+                fut.set_exception(exc)
+            return
+        self.store.set_zone_template(zone, vec, now, seconds)
+        try:
+            self.store.save()
+        except OSError:
+            log.exception("could not save calibration to %s", self.store.path)
+        self.classifier.set_template(zone, vec)
+        result = {"kind": "zone", "zone": zone, "seconds": seconds}
+        self.emit({"type": "sensing.calibrated", "layer": "physical", "severity": "info", "source": "sensing",
+                   "title": f"Zone {zone} calibrated", "zone": zone, "data": dict(result)})
+        if fut is not None and not fut.done():
+            fut.set_result(result)
+
+    def _calibration_running(self) -> bool:
+        return self._calibrator is not None or self._zone_cal is not None
+
     def begin_calibrate_empty(self, seconds: int) -> None:
-        if self._calibrator is not None:
+        if self._calibration_running():
             raise RuntimeError("calibration already running")
         self._calibrator = EmptyCalibrator(self.links, seconds, ticks_per_s=TICKS_PER_S)
 
@@ -164,13 +205,33 @@ class SensingEngine:
         self._cal_future = fut
         return await fut
 
+    def begin_calibrate_zone(self, zone: str, seconds: int) -> None:
+        if zone not in ZONES:
+            raise ValueError(f"unknown zone {zone!r}; expected one of {ZONES}")
+        if not self.store.is_calibrated():
+            raise CalibrationError("calibrate empty room first")
+        if self._calibration_running():
+            raise RuntimeError("calibration already running")
+        self._zone_cal = ZoneCalibrator(zone, seconds, gate_sum=float(self.cfg["zone_gate_sum"]))
+
     async def calibrate_zone(self, zone: str, seconds: int) -> dict:
-        raise NotImplementedError("zone calibration arrives with A3.3b")
+        self.begin_calibrate_zone(zone, seconds)
+        fut = asyncio.get_running_loop().create_future()
+        self._cal_future = fut
+        return await fut
 
     def load_calibration(self, path: str | Path | None = None) -> bool:
         if path is not None:
             self.store.path = Path(path)
-        return self.store.load()
+        ok = self.store.load()
+        if ok:
+            for zone, vec in self.store.zone_templates.items():
+                if zone in self.classifier.templates:
+                    try:
+                        self.classifier.set_template(zone, vec)
+                    except ValueError:
+                        log.warning("ignoring saved template for %s: wrong length", zone)
+        return ok
 
     def reset_count(self) -> None:
         self._occupancy = 0
@@ -179,7 +240,7 @@ class SensingEngine:
     def _sensing_state(self) -> str:
         if self._replay:
             return "replay"
-        if self._calibrator is not None:
+        if self._calibration_running():
             return "calibrating"
         if not self.store.is_calibrated():
             return "uncalibrated"

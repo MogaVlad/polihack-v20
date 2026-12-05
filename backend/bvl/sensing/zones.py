@@ -18,7 +18,9 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-ZONES = ["door", "desk", "workbench", "rack"]
+from bvl.sensing.calibration import CalibrationError
+
+ZONES =["door", "desk", "workbench", "rack"]
 ZONE_SIDE = {"door": "0-3", "desk": "0-1", "workbench": "1-2", "rack": "2-3"}   # contract §9
 DIAGONALS = ["0-2", "1-3"]
 
@@ -100,3 +102,38 @@ class ZoneClassifier:
                 self._cand_since = None
         res.confirmed = self.confirmed
         return res
+
+
+class ZoneCalibrator:
+    """Learns a zone template while a person walks inside that zone (A3.3b)."""
+
+    def __init__(self, zone: str, seconds: float, *, gate_sum: float = 8.0, min_samples: int = 20):
+        self.zone = zone
+        self.seconds = float(seconds)
+        self.gate_sum = float(gate_sum)
+        self.min_samples = int(min_samples)
+        self.started_at: float | None = None
+        self._vecs: list[np.ndarray] = []
+
+    def start(self, now: float) -> None:
+        self.started_at = now
+
+    def add(self, now: float, f: np.ndarray) -> None:
+        f = np.asarray(f, dtype=np.float64)
+        if float(f[f > 0].sum()) < self.gate_sum:
+            return
+        norm = float(np.linalg.norm(f))
+        if norm > 0:
+            self._vecs.append(f / norm)
+
+    def is_done(self, now: float) -> bool:
+        return self.started_at is not None and now - self.started_at >= self.seconds - _TOL
+
+    def finish(self) -> list[float]:
+        if len(self._vecs) < self.min_samples:
+            raise CalibrationError("not enough motion")
+        mean = np.mean(self._vecs, axis=0)
+        norm = float(np.linalg.norm(mean))
+        if norm == 0:
+            raise CalibrationError("not enough motion")
+        return [float(x) for x in mean / norm]

@@ -169,9 +169,3 @@ def test_set_node_port_and_debug_amps(tmp_path):
     amps = eng.debug_amplitudes("0-1")
     assert len(amps) == 52
     assert eng.debug_amplitudes("9-9") is None
-
-
-def test_zone_calibration_not_yet(tmp_path):
-    eng, _ = make(tmp_path)
-    with pytest.raises(NotImplementedError):
-        asyncio.run(eng.calibrate_zone("desk", 20))

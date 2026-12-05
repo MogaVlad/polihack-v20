@@ -115,8 +115,10 @@ class LinkBaseline:
 class CalibrationError(Exception):
     """Raised when some links had too few samples during a calibration window."""
 
-    def __init__(self, missing_links: list[str], message: str | None = None):
-        self.missing_links = list(missing_links)
+    def __init__(self, missing_links: list[str] | str | None = None, message: str | None = None):
+        if isinstance(missing_links, str):          # CalibrationError("calibrate empty room first")
+            missing_links, message = [], missing_links
+        self.missing_links = list(missing_links or [])
         super().__init__(message or f"not enough data for links: {', '.join(self.missing_links)}")
 
 
