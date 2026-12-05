@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+pyserial
+numpy
+pyyaml
+httpx
+python-dotenv
+jinja2
+pytest
