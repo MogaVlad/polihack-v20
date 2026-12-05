@@ -60,3 +60,14 @@ def test_wizard_js_contents():
                    "Stay OUTSIDE the square and keep still", "Walk around inside the"):
         assert needle in JS, needle
     assert "AbortController" not in JS
+
+
+# A5.3: subcarrier heatmap
+@pytest.mark.parametrize("dom_id", ["hm-link", "heatmap"])
+def test_heatmap_ids_present(dom_id):
+    assert f'id="{dom_id}"' in HTML
+
+
+def test_heatmap_js_contents():
+    assert "/ws/sensing" in JS
+    assert "<canvas" in HTML

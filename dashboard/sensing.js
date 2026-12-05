@@ -1,4 +1,4 @@
-// Sensing debug page (cards A5.1, A5.2): live per-link z charts, rate, RSSI, node status, calibration wizard.
+// Sensing debug page (cards A5.1, A5.2, A5.3): live per-link z charts, rate, RSSI, node status, calibration wizard.
 // Data: /ws/ui {"kind":"state"} messages at 5 Hz, or a local generator with ?mock=1.
 "use strict";
 
@@ -277,6 +277,75 @@ function initWizard() {
   renderWizard(null);
 }
 
+// ---------------------------------------------------------------- subcarrier heatmap (A5.3)
+const HM_COLS = 52, HM_ROWS = 100;    // 52 useful subcarriers x 10 s at 10 Hz
+let hmSocket = null, hmTimer = null, hmImage = null;
+
+function hmColour(v) {
+  // 0.6 -> blue, 1.0 -> white-ish, 1.4 -> red
+  const x = Math.max(0, Math.min(1, (v - 0.6) / 0.8));
+  const r = Math.round(x < 0.5 ? 60 + x * 2 * 195 : 255);
+  const g = Math.round(x < 0.5 ? 90 + x * 2 * 150 : 240 - (x - 0.5) * 2 * 200);
+  const b = Math.round(x < 0.5 ? 255 : 255 - (x - 0.5) * 2 * 215);
+  return [r, g, b];
+}
+
+function hmPushRow(amps) {
+  const canvas = el("heatmap");
+  if (!canvas || !Array.isArray(amps)) return;
+  const ctx = canvas.getContext("2d");
+  if (!hmImage) hmImage = ctx.createImageData(HM_COLS, HM_ROWS);
+  const d = hmImage.data;
+  d.copyWithin(0, HM_COLS * 4);                   // scroll up one row
+  const base = (HM_ROWS - 1) * HM_COLS * 4;
+  for (let i = 0; i < HM_COLS; i++) {
+    const [r, g, b] = hmColour(Number(amps[i]) || 0);
+    d[base + i * 4] = r; d[base + i * 4 + 1] = g; d[base + i * 4 + 2] = b; d[base + i * 4 + 3] = 255;
+  }
+  ctx.putImageData(hmImage, 0, 0);
+}
+
+function hmClear() {
+  hmImage = null;
+  const canvas = el("heatmap");
+  if (canvas) canvas.getContext("2d").clearRect(0, 0, HM_COLS, HM_ROWS);
+}
+
+function hmMockRow(t) {
+  const out = [];
+  for (let i = 0; i < HM_COLS; i++) {
+    out.push(1 + 0.25 * Math.sin(i * 0.35 + t * 1.3) * Math.sin(t * 0.4) + 0.05 * (Math.random() - 0.5));
+  }
+  return out;
+}
+
+function hmConnect(link) {
+  if (hmSocket) { hmSocket.onclose = null; hmSocket.close(); hmSocket = null; }
+  if (hmTimer) { clearInterval(hmTimer); hmTimer = null; }
+  hmClear();
+  if (MOCK) {
+    const t0 = Date.now();
+    hmTimer = setInterval(() => hmPushRow(hmMockRow((Date.now() - t0) / 1000 + LINKS.indexOf(link))), 100);
+    return;
+  }
+  const proto = location.protocol === "https:" ? "wss://" : "ws://";
+  const ws = new WebSocket(proto + location.host + "/ws/sensing?link=" + encodeURIComponent(link));
+  ws.onmessage = (msg) => {
+    let data;
+    try { data = JSON.parse(msg.data); } catch (e) { return; }
+    if (data && data.link === link) hmPushRow(data.amps);
+  };
+  ws.onclose = () => { if (hmSocket === ws) setTimeout(() => { if (hmSocket === ws) hmConnect(link); }, 3000); };
+  hmSocket = ws;
+}
+
+function initHeatmap() {
+  const sel = el("hm-link");
+  if (!sel) return;
+  sel.addEventListener("change", () => hmConnect(sel.value));
+  hmConnect(sel.value);
+}
+
 // ---------------------------------------------------------------- config
 function loadConfig() {
   if (location.protocol === "file:") return Promise.resolve();
@@ -299,6 +368,7 @@ function init() {
     LINKS.forEach(buildChart);
     LINKS.forEach(renderChart);
     if (MOCK) startMock(); else connect();
+    initHeatmap();
   });
 }
 
